@@ -33,8 +33,10 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
+from xml.dom import minidom
 
 import openpyxl
 
@@ -65,6 +67,11 @@ CADI_PVMS = {
 PENDING_STATUSES = {"Resolved 3/4", "3/4 Reviewed"}
 P12 = {"P1", "P2"}
 BRANDS = ("JIRA", "Buick", "Cadi")
+P12_TITLES = {
+    "Buick": "JIRA Buick 2.0 bug P1 P2 概览",
+    "Cadi": "JIRA Cadi Rebuild P1 P2 概览",
+}
+P12_PICTURE_NAME = "Weekly P1 P2"
 RUN_RE = re.compile(r"(<a:t(?:\s[^>]*)?>)(.*?)(</a:t>)", re.S)
 
 
@@ -749,14 +756,17 @@ def png_size(path: Path) -> tuple[int, int]:
 
 def slide_kind(texts: list[str]) -> tuple[str, str] | None:
     blob = "".join(texts)
+    # 标题可能拆成多个文本段。不能把所有提到 P1 P2 的页面都当作 Buick 概览。
+    compact = "".join(blob.split()).casefold()
+    for brand, title in P12_TITLES.items():
+        if title.replace(" ", "").casefold() in compact:
+            return ("p12", brand)
     if "本周累计新增" in blob:
         if "Cadi" in blob:
             return ("chart", "Cadi")
         if "Buick" in blob:
             return ("chart", "Buick")
         return ("chart", "JIRA")
-    if "P1 P2" in blob or "P1P2" in blob:
-        return ("p12", "Cadi" if "Cadi" in blob else "Buick")
     return None
 
 
@@ -804,37 +814,133 @@ def update_p12_text(texts: list[str], item: dict) -> list[str]:
     return updated
 
 
-def largest_media(slide_xml: str, rels_xml: str) -> tuple[str, str]:
-    best = None
-    for picture in re.findall(r"<p:pic>.*?</p:pic>", slide_xml, flags=re.S):
-        embed = re.search(r'r:embed="([^"]+)"', picture)
-        extent = re.search(r'<a:ext cx="(\d+)" cy="(\d+)"', picture)
-        if not embed or not extent:
+def image_references(files: dict[str, bytes]) -> Counter[str]:
+    """同一张图片可能被多个页面、母版或版式引用。"""
+    counts = Counter()
+    for name, data in files.items():
+        if not name.endswith(".rels"):
             continue
-        area = int(extent.group(1)) * int(extent.group(2))
-        if best is None or area > best[0]:
-            best = (area, embed.group(1), extent.group(0), int(extent.group(1)))
-    if best is None:
-        raise RuntimeError("这一页没有图片")
-    target = re.search(rf'Id="{best[1]}"[^>]*Target="([^"]+)"', rels_xml)
-    media = "ppt/" + posixpath.normpath(posixpath.join("slides", target.group(1))).split("ppt/")[-1]
-    if not media.startswith("ppt/media/"):
-        media = posixpath.normpath(posixpath.join("ppt/slides", target.group(1)))
-    return media, best[1]
+        folder = posixpath.dirname(posixpath.dirname(name))
+        for rel in minidom.parseString(data).getElementsByTagName("Relationship"):
+            if rel.getAttribute("Type").endswith("/image"):
+                target = posixpath.join(folder, rel.getAttribute("Target"))
+                counts[posixpath.normpath(target).lstrip("/")] += 1
+    return counts
 
 
-def fit_picture_height(slide_xml: str, rel_id: str, image: Path) -> str:
-    width, height = png_size(image)
+def add_table_picture(slide: minidom.Document) -> minidom.Element:
+    def add(parent, tag, **attrs):
+        node = slide.createElement(tag)
+        for key, value in attrs.items():
+            node.setAttribute(key, value)
+        parent.appendChild(node)
+        return node
 
-    def replace(match: re.Match) -> str:
-        picture = match.group(0)
-        if f'r:embed="{rel_id}"' not in picture:
-            return picture
-        extent = re.search(r'<a:ext cx="(\d+)" cy="\d+"', picture)
-        new_height = round(int(extent.group(1)) * height / width)
-        return picture[: extent.start()] + f'<a:ext cx="{extent.group(1)}" cy="{new_height}"' + picture[extent.end() :]
+    ids = [int(node.getAttribute("id")) for node in slide.getElementsByTagName("p:cNvPr")]
+    tree = slide.getElementsByTagName("p:spTree")[0]
+    pic = slide.createElement("p:pic")
+    extensions = next((node for node in tree.childNodes if node.nodeName == "p:extLst"), None)
+    tree.insertBefore(pic, extensions)
+    props = add(pic, "p:nvPicPr")
+    add(props, "p:cNvPr", id=str(max(ids, default=0) + 1))
+    add(add(props, "p:cNvPicPr"), "a:picLocks", noChangeAspect="1")
+    add(props, "p:nvPr")
+    fill = add(pic, "p:blipFill")
+    add(fill, "a:blip")
+    add(add(fill, "a:stretch"), "a:fillRect")
+    shape = add(pic, "p:spPr")
+    transform = add(shape, "a:xfrm")
+    add(transform, "a:off")
+    add(transform, "a:ext")
+    add(add(shape, "a:prstGeom", prst="rect"), "a:avLst")
+    return pic
 
-    return re.sub(r"<p:pic>.*?</p:pic>", replace, slide_xml, flags=re.S)
+
+def report_picture(slide: minidom.Document, size: tuple[int, int], table: Path | None) -> minidom.Element:
+    """旧模板的正文图横跨大半页。右上角装饰图即使面积最大也不能替换。"""
+    width, height = size
+    top = height // 3
+    candidates = []
+    for pic in slide.getElementsByTagName("p:pic"):
+        if pic.parentNode.nodeName != "p:spTree":
+            continue
+        transforms = pic.getElementsByTagName("a:xfrm")
+        if not transforms or not pic.getElementsByTagName("a:blip"):
+            continue
+        off = transforms[0].getElementsByTagName("a:off")[0]
+        ext = transforms[0].getElementsByTagName("a:ext")[0]
+        x, y = int(off.getAttribute("x")), int(off.getAttribute("y"))
+        if x >= width // 2 and y < height // 4:
+            top = max(top, y + int(ext.getAttribute("cy")) + height // 50)
+            continue
+        marked = pic.getElementsByTagName("p:cNvPr")[0].getAttribute("name") == P12_PICTURE_NAME
+        cx, cy = int(ext.getAttribute("cx")), int(ext.getAttribute("cy"))
+        if marked or (y >= height // 4 and cx >= width // 2):
+            candidates.append((marked, cx * cy, pic))
+    picture = max(candidates, key=lambda item: item[:2])[2] if candidates else None
+    if table is None:
+        if picture is None:
+            raise RuntimeError("概览页缺少正文趋势图")
+        return picture
+
+    if picture is None:
+        picture = add_table_picture(slide)
+    # 重新生成整张表，去掉旧截图的裁剪，并按比例放在页眉下方。
+    for crop in picture.getElementsByTagName("a:srcRect"):
+        crop.parentNode.removeChild(crop)
+    picture.getElementsByTagName("p:cNvPr")[0].setAttribute("name", P12_PICTURE_NAME)
+    image_w, image_h = png_size(table)
+    if top >= height * 0.96:
+        raise RuntimeError("概览页的页眉下方没有空间放明细表")
+    scale = min(width * 0.95 / image_w, (height * 0.96 - top) / image_h)
+    cx, cy = round(image_w * scale), round(image_h * scale)
+    transform = picture.getElementsByTagName("a:xfrm")[0]
+    off = transform.getElementsByTagName("a:off")[0]
+    ext = transform.getElementsByTagName("a:ext")[0]
+    off.setAttribute("x", str((width - cx) // 2))
+    off.setAttribute("y", str(top))
+    ext.setAttribute("cx", str(cx))
+    ext.setAttribute("cy", str(cy))
+    return picture
+
+
+def set_picture_image(
+    files: dict[str, bytes], refs: Counter[str], slide_id: str, picture: minidom.Element, image: Path
+) -> None:
+    rels_name = f"ppt/slides/_rels/{slide_id}.xml.rels"
+    rels = minidom.parseString(files[rels_name])
+    links = {rel.getAttribute("Id"): rel for rel in rels.getElementsByTagName("Relationship")}
+    blip = picture.getElementsByTagName("a:blip")[0]
+    rid = blip.getAttribute("r:embed")
+    # 只有本页这一个图形独占的 PNG 才能原地更新。
+    blips = picture.ownerDocument.getElementsByTagName("a:blip")
+    if rid in links and sum(node.getAttribute("r:embed") == rid for node in blips) == 1:
+        target = links[rid].getAttribute("Target")
+        media = posixpath.normpath(posixpath.join("ppt/slides", target)).lstrip("/")
+        if media in files and media.endswith(".png") and refs[media] == 1:
+            files[media] = image.read_bytes()
+            return
+
+    index = 1
+    while f"rId{index}" in links or f"ppt/media/{slide_id}_{index}.png" in files:
+        index += 1
+    rid = f"rId{index}"
+    filename = f"{slide_id}_{index}.png"
+    rel = rels.createElement("Relationship")
+    rel.setAttribute("Id", rid)
+    rel.setAttribute("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image")
+    rel.setAttribute("Target", f"../media/{filename}")
+    rels.documentElement.appendChild(rel)
+    blip.setAttribute("r:embed", rid)
+    files[rels_name] = rels.toxml(encoding="UTF-8", standalone=True)
+    files[f"ppt/media/{filename}"] = image.read_bytes()
+    types = minidom.parseString(files["[Content_Types].xml"])
+    if not any(node.getAttribute("Extension").lower() == "png" for node in types.getElementsByTagName("Default")):
+        png = types.createElement("Default")
+        png.setAttribute("Extension", "png")
+        png.setAttribute("ContentType", "image/png")
+        types.documentElement.appendChild(png)
+        files["[Content_Types].xml"] = types.toxml(encoding="UTF-8", standalone=True)
 
 
 def replace_date_runs(xml: str, old: dt.date, new: dt.date) -> str:
@@ -863,8 +969,11 @@ def latest_ppt_name(names: list[str]) -> str:
 
 def update_ppt(path: Path, dates: dict, stats: dict, images: Path, shift_dates: bool, source_friday: dt.date | None) -> None:
     with zipfile.ZipFile(path) as archive:
-        files = {item.filename: archive.read(item.filename) for item in archive.infolist()}
-        infos = list(archive.infolist())
+        infos = {item.filename: item for item in archive.infolist()}
+        files = {name: archive.read(name) for name in infos}
+    size = minidom.parseString(files["ppt/presentation.xml"]).getElementsByTagName("p:sldSz")[0]
+    slide_size = int(size.getAttribute("cx")), int(size.getAttribute("cy"))
+    refs = image_references(files)
     if shift_dates and source_friday is not None:
         old_cutoff = source_friday + dt.timedelta(days=1)
         for name in list(files):
@@ -873,7 +982,7 @@ def update_ppt(path: Path, dates: dict, stats: dict, images: Path, shift_dates: 
                     files[name].decode("utf-8"), old_cutoff, dates["cutoff"]
                 ).encode("utf-8")
     tables = {}
-    for brand in ("Buick", "Cadi"):
+    for brand in P12_TITLES:
         picture = images / f"{brand}_p12.png"
         render_table(p12_table(stats[brand]["p12_rows"]), picture)
         tables[brand] = picture
@@ -889,20 +998,18 @@ def update_ppt(path: Path, dates: dict, stats: dict, images: Path, shift_dates: 
         mode, brand = kind
         if mode == "chart":
             texts = update_overview_text(texts, stats[brand])
-            media_name, _ = largest_media(xml, files[f"ppt/slides/_rels/{match.group(1)}.xml.rels"].decode("utf-8"))
-            files[media_name] = (images / f"{brand}.png").read_bytes()
+            image = images / f"{brand}.png"
         else:
             texts = update_p12_text(texts, stats[brand])
-            rels = files[f"ppt/slides/_rels/{match.group(1)}.xml.rels"].decode("utf-8")
-            media_name, rel_id = largest_media(xml, rels)
-            files[media_name] = tables[brand].read_bytes()
-            xml = fit_picture_height(xml, rel_id, tables[brand])
-        files[name] = rewrite_runs(xml, texts).encode("utf-8")
+            image = tables[brand]
+        slide = minidom.parseString(rewrite_runs(xml, texts))
+        picture = report_picture(slide, slide_size, image if mode == "p12" else None)
+        set_picture_image(files, refs, match.group(1), picture, image)
+        files[name] = slide.toxml(encoding="UTF-8", standalone=True)
     temporary = path.with_suffix(".tmp.pptx")
-    with zipfile.ZipFile(path) as source, zipfile.ZipFile(temporary, "w") as target:
-        stored = {item.filename: item for item in source.infolist()}
-        for item in infos:
-            target.writestr(stored[item.filename], files[item.filename])
+    with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as target:
+        for name, data in files.items():
+            target.writestr(infos.get(name, name), data)
     os.replace(temporary, path)
     if zipfile.ZipFile(path).testzip() is not None:
         raise RuntimeError("周报写入后校验失败")
